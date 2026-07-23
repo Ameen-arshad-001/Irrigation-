@@ -1,0 +1,726 @@
+views
+from django.http import JsonResponse
+from rest_framework import viewsets, status
+from rest_framework.decorators import api_view
+from rest_framework.response import Response
+from rest_framework.decorators import action
+from threading import Thread
+import json
+
+from .models import Project, SensorData, Schedule, DeviceConfig, Device, SoilCalibration
+from .serializers import ProjectSerializer, SensorDataSerializer, ScheduleSerializer, DeviceConfigSerializer, DeviceSerializer, SoilCalibrationSerializer
+#from .mqtt_client import send_add_schedule, send_control_signal, send_valve_command, send_delete_schedule, request_schedule_list, send_temp_threshold 
+from .mqtt_listener import (
+    send_add_schedule,
+    send_valve_command,
+    send_delete_schedule,
+    request_schedule_list,
+    send_temp_threshold,
+    
+)
+
+@api_view(["GET", "POST"])
+def soil_calibration(request, mac, sensor):
+    """
+    sensor = 'soilsensor1' or 'soilsensor2'
+    GET ? returns calibration data
+    POST ? saves + publishes via MQTT
+    """
+    if request.method == "GET":
+        try:
+            cal = SoilCalibration.objects.get(mac=mac, sensor=sensor)
+            return Response(SoilCalibrationSerializer(cal).data)
+        except SoilCalibration.DoesNotExist:
+            return Response({
+                "input_low": "",
+                "input_high": "",
+                "output_low": "",
+                "output_high": ""
+            })
+
+    if request.method == "POST":
+        data = request.data
+        cal, _ = SoilCalibration.objects.update_or_create(
+            mac=mac,
+            sensor=sensor,
+            defaults={
+                "input_low": data["input_low"],
+                "input_high": data["input_high"],
+                "output_low": data["output_low"],
+                "output_high": data["output_high"],
+            }
+        )
+
+        # publish to ESP32
+        import paho.mqtt.publish as publish
+        topic = f"project/irrigation/{mac}/calibration/{sensor}"
+        publish.single(topic, json.dumps(data), hostname="46.202.167.106")
+
+        return Response({"status": "ok", "message": "Calibration saved & sent to device"})
+
+
+
+
+class DeviceViewSet(viewsets.ReadOnlyModelViewSet):
+    queryset = Device.objects.all().order_by("-last_seen")
+    serializer_class = DeviceSerializer
+
+@api_view(["GET"])
+def last_device(request):
+    dev = Device.objects.order_by("-last_seen").first()
+    if not dev:
+        return Response({"mac": None}, status=200)
+    return Response(DeviceSerializer(dev).data)
+
+@api_view(["GET"])
+def get_device_config(request, mac):
+    cfg, created = DeviceConfig.objects.get_or_create(mac_address=mac)
+    return Response(DeviceConfigSerializer(cfg).data)
+
+@api_view(["POST"])
+def update_temp_threshold(request, mac):
+    """
+    body: { "temp_threshold_c": 28.5 }
+    """
+    try:
+        value = request.data.get("temp_threshold_c")
+        if value is None:
+            return Response({"error":"temp_threshold_c required"}, status=status.HTTP_400_BAD_REQUEST)
+
+        value = float(value)
+        # basic validation
+        if not (0.0 <= value <= 100.0):
+            return Response({"error":"threshold out of allowed range"}, status=status.HTTP_400_BAD_REQUEST)
+
+        cfg, _ = DeviceConfig.objects.get_or_create(mac_address=mac)
+        cfg.temp_threshold_c = value
+        cfg.save()
+
+        # Publish to device via MQTT
+        send_temp_threshold(mac, value)
+
+        return Response(DeviceConfigSerializer(cfg).data, status=status.HTTP_200_OK)
+    except Exception as e:
+        return Response({"error":str(e)}, status=status.HTTP_400_BAD_REQUEST)
+
+
+@api_view(["POST"])
+def control_valve(request):
+    """
+    POST body example:
+    {
+        "macAddress": "A0:B7:65:DC:72:50",
+        "valveName": "valve_1",
+        "valveStatus": 1      # 1 = ON, 0 = OFF
+    }
+    """
+    mac = request.data.get("macAddress")
+    valve_status = request.data.get("valveStatus")
+    valve_name = request.data.get("valveName")
+
+    # ? Validate input
+    if not mac or valve_status is None or not valve_name:
+        return Response(
+            {"error": "macAddress, valveName, and valveStatus are required"},
+            status=400,
+        )
+
+    try:
+        # ? Send MQTT command non-blocking / async
+        Thread(
+            target=send_valve_command,
+            args=(mac, valve_name, valve_status),
+            daemon=True,   # <-- prevents thread leak
+        ).start()
+
+        return Response(
+            {"status": f"{valve_name} turned {'ON' if valve_status == 1 else 'OFF'}"},
+            status=200,
+        )
+
+    except Exception as e:
+        return Response({"error": str(e)}, status=500)
+
+
+# ? ADD SCHEDULE (auto-limit 7 latest globally)
+@api_view(["POST"])
+def add_schedule(request):
+    """
+    Expected payload:
+      <slot>/<start>/<end>/<valve>/<status>/<days>
+    Example:
+      1/11:01/11:02/motor_1/1/Tue
+    """
+    payload = request.data.get("payload")
+    if not payload:
+        return Response({"error": "Missing 'payload' field"}, status=status.HTTP_400_BAD_REQUEST)
+
+    try:
+        parts = payload.split("/")
+        if len(parts) != 6:
+            return Response(
+                {"error": f"Invalid payload format (expected 6 parts, got {len(parts)})", "payload": payload},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+
+        slot_str, start_time, end_time, valve_name, valve_status, days = parts
+
+        # Convert and validate
+        slot = int(slot_str)
+        start_hour, start_minute = map(int, start_time.split(":"))
+        valve_status_bool = valve_status.strip() == "1"
+
+        # ? Delete existing schedule in same slot (if any)
+        existing = Schedule.objects.filter(slot=slot).first()
+        if existing:
+            send_delete_schedule(existing.slot)
+            existing.delete()
+
+        # ? Create new schedule entry
+        schedule = Schedule.objects.create(
+            slot=slot,
+            valveName=valve_name.strip(),
+            startHour=start_hour,
+            startMinute=start_minute,
+            endTime=end_time.strip(),
+            valveStatus=valve_status_bool,
+            days=days.strip(),
+        )
+
+        # ? Notify ESP32
+        send_add_schedule(valve_name, start_hour, start_minute, end_time, valve_status, days, slot=slot)
+
+        # ? Keep only 7 schedules
+        total = Schedule.objects.count()
+        if total > 7:
+            extras = Schedule.objects.all().order_by("created_at")[7:]
+            for old in extras:
+                send_delete_schedule(old.slot)
+                old.delete()
+
+        return Response(
+            {
+                "status": f"? Schedule slot {slot} saved successfully",
+                "payload": payload,
+                "data": ScheduleSerializer(schedule).data,
+            },
+            status=status.HTTP_200_OK,
+        )
+
+    except Exception as e:
+        return Response({"error": str(e)}, status=status.HTTP_400_BAD_REQUEST)
+
+
+@api_view(["GET"])
+def list_schedules(request):
+    """
+    Return up to 7 latest schedules and trigger ESP32 sync.
+    """
+    try:
+        schedules = Schedule.objects.all().order_by("slot")[:7]
+        request_schedule_list()
+        serializer = ScheduleSerializer(schedules, many=True)
+        return Response(serializer.data, status=status.HTTP_200_OK)
+    except Exception as e:
+        return Response({"error": str(e)}, status=status.HTTP_500_INTERNAL_SERVER_ERROR)
+
+
+@api_view(["DELETE"])
+def delete_schedule(request, pk):
+    """
+    Deletes schedule by primary key or slot number.
+    Sends the slot number to ESP32 for EEPROM deletion.
+    """
+    try:
+        schedule = Schedule.objects.filter(pk=pk).first() or Schedule.objects.filter(slot=pk).first()
+        if not schedule:
+            return Response({"error": "Schedule not found"}, status=status.HTTP_404_NOT_FOUND)
+
+        slot = schedule.slot
+
+        # ?? Send to ESP32
+        send_delete_schedule(slot)
+
+        # ??? Delete from DB
+        schedule.delete()
+
+        return Response(
+            {"status": f"??? Schedule slot {slot} deleted successfully"},
+            status=status.HTTP_200_OK,
+        )
+
+    except Exception as e:
+        return Response({"error": str(e)}, status=status.HTTP_400_BAD_REQUEST)
+
+
+class ProjectViewSet(viewsets.ModelViewSet):
+    queryset = Project.objects.all()
+    serializer_class = ProjectSerializer
+
+class SensorDataViewSet(viewsets.ReadOnlyModelViewSet):
+    queryset = SensorData.objects.all().order_by('-timestamp')[:100]
+    serializer_class = SensorDataSerializer
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+#project/urls.py
+
+from django.urls import path, include
+from rest_framework import routers
+from .views import ProjectViewSet, SensorDataViewSet, control_valve, get_device_config, update_temp_threshold, DeviceViewSet 
+from . import views
+
+router = routers.DefaultRouter()
+router.register(r'projects', ProjectViewSet)
+router.register(r'sensor-data', SensorDataViewSet)
+router.register('devices', DeviceViewSet)
+
+urlpatterns = [
+    path('', include(router.urls)),
+    path('api/', include(router.urls)),
+    path("schedule/add/", views.add_schedule, name="add_schedule"),
+    path("schedule/delete/<int:pk>/", views.delete_schedule, name="delete_schedule"),
+    path("schedule/list/", views.list_schedules, name="list_schedules"),
+    path("control/", control_valve, name="control_valve"),
+    path("device/<path:mac>/config/", get_device_config),
+    path("device/<path:mac>/config/update/", update_temp_threshold),
+ 
+]
+
+
+
+view
+from django.http import JsonResponse
+from rest_framework import viewsets, status
+from rest_framework.decorators import api_view
+from rest_framework.response import Response
+from rest_framework.decorators import action
+
+from .models import Project, SensorData, Schedule, DeviceConfig, Device
+from .serializers import ProjectSerializer, SensorDataSerializer, ScheduleSerializer, DeviceConfigSerializer, DeviceSerializer
+from .mqtt_client import send_add_schedule, send_control_signal, send_valve_command, send_delete_schedule, request_schedule_list, send_temp_threshold 
+
+class DeviceViewSet(viewsets.ModelViewSet):
+    queryset = Device.objects.all()
+    serializer_class = DeviceSerializer
+
+    @action(detail=False, methods=['post'])
+    def register(self, request):
+        mac = request.data.get('mac')
+        ip = request.data.get('ip')
+        fw = request.data.get('fw_version', '1.0.0')
+
+        if not mac:
+            return Response({'error': 'MAC address required'}, status=400)
+
+        device, created = Device.objects.update_or_create(
+            mac=mac,
+            defaults={'ip_address': ip, 'firmware_version': fw}
+        )
+
+        return Response({'status': 'ok', 'created': created, 'mac': device.mac})
+
+
+@api_view(["GET"])
+def get_device_config(request, mac):
+    cfg, created = DeviceConfig.objects.get_or_create(mac_address=mac)
+    return Response(DeviceConfigSerializer(cfg).data)
+
+@api_view(["POST"])
+def update_temp_threshold(request, mac):
+    """
+    body: { "temp_threshold_c": 28.5 }
+    """
+    try:
+        value = request.data.get("temp_threshold_c")
+        if value is None:
+            return Response({"error":"temp_threshold_c required"}, status=status.HTTP_400_BAD_REQUEST)
+
+        value = float(value)
+        # basic validation
+        if not (0.0 <= value <= 100.0):
+            return Response({"error":"threshold out of allowed range"}, status=status.HTTP_400_BAD_REQUEST)
+
+        cfg, _ = DeviceConfig.objects.get_or_create(mac_address=mac)
+        cfg.temp_threshold_c = value
+        cfg.save()
+
+        # Publish to device via MQTT
+        send_temp_threshold(mac, value)
+
+        return Response(DeviceConfigSerializer(cfg).data, status=status.HTTP_200_OK)
+    except Exception as e:
+        return Response({"error":str(e)}, status=status.HTTP_400_BAD_REQUEST)
+
+
+@api_view(["POST"])
+def control_valve(request):
+    """
+    POST Example:
+    {
+        "macAddress": "A0:B7:65:DC:72:50",
+        "valveName": "valve_1",
+        "valveStatus": 1
+    }
+    """
+    mac = request.data.get("macAddress")
+    valve_status = request.data.get("valveStatus")
+    valve_name = request.data.get("valveName")
+
+    if not mac or valve_status is None or not valve_name:
+        return Response(
+            {"error": "macAddress, valveName, and valveStatus are required"},
+            status=status.HTTP_400_BAD_REQUEST,
+        )
+
+    try:
+        send_valve_command(mac, valve_name, valve_status)
+        return Response(
+            {"status": f"{valve_name} turned {'ON' if str(valve_status) == '1' else 'OFF'}"},
+            status=status.HTTP_200_OK,
+        )
+    except Exception as e:
+        return Response({"error": str(e)}, status=status.HTTP_500_INTERNAL_SERVER_ERROR)
+
+
+# ? ADD SCHEDULE (auto-limit 7 latest globally)
+@api_view(["POST"])
+def add_schedule(request):
+    """
+    Expected payload:
+      <slot>/<start>/<end>/<valve>/<status>/<days>
+    Example:
+      1/11:01/11:02/motor_1/1/Tue
+    """
+    payload = request.data.get("payload")
+    if not payload:
+        return Response({"error": "Missing 'payload' field"}, status=status.HTTP_400_BAD_REQUEST)
+
+    try:
+        parts = payload.split("/")
+        if len(parts) != 6:
+            return Response(
+                {"error": f"Invalid payload format (expected 6 parts, got {len(parts)})", "payload": payload},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+
+        slot_str, start_time, end_time, valve_name, valve_status, days = parts
+
+        # Convert and validate
+        slot = int(slot_str)
+        start_hour, start_minute = map(int, start_time.split(":"))
+        valve_status_bool = valve_status.strip() == "1"
+
+        # ? Delete existing schedule in same slot (if any)
+        existing = Schedule.objects.filter(slot=slot).first()
+        if existing:
+            send_delete_schedule(existing.slot)
+            existing.delete()
+
+        # ? Create new schedule entry
+        schedule = Schedule.objects.create(
+            slot=slot,
+            valveName=valve_name.strip(),
+            startHour=start_hour,
+            startMinute=start_minute,
+            endTime=end_time.strip(),
+            valveStatus=valve_status_bool,
+            days=days.strip(),
+        )
+
+        # ? Notify ESP32
+        send_add_schedule(valve_name, start_hour, start_minute, end_time, valve_status, days, slot=slot)
+
+        # ? Keep only 7 schedules
+        total = Schedule.objects.count()
+        if total > 7:
+            extras = Schedule.objects.all().order_by("created_at")[7:]
+            for old in extras:
+                send_delete_schedule(old.slot)
+                old.delete()
+
+        return Response(
+            {
+                "status": f"? Schedule slot {slot} saved successfully",
+                "payload": payload,
+                "data": ScheduleSerializer(schedule).data,
+            },
+            status=status.HTTP_200_OK,
+        )
+
+    except Exception as e:
+        return Response({"error": str(e)}, status=status.HTTP_400_BAD_REQUEST)
+
+
+@api_view(["GET"])
+def list_schedules(request):
+    """
+    Return up to 7 latest schedules and trigger ESP32 sync.
+    """
+    try:
+        schedules = Schedule.objects.all().order_by("slot")[:7]
+        request_schedule_list()
+        serializer = ScheduleSerializer(schedules, many=True)
+        return Response(serializer.data, status=status.HTTP_200_OK)
+    except Exception as e:
+        return Response({"error": str(e)}, status=status.HTTP_500_INTERNAL_SERVER_ERROR)
+
+
+@api_view(["DELETE"])
+def delete_schedule(request, pk):
+    """
+    Deletes schedule by primary key or slot number.
+    Sends the slot number to ESP32 for EEPROM deletion.
+    """
+    try:
+        schedule = Schedule.objects.filter(pk=pk).first() or Schedule.objects.filter(slot=pk).first()
+        if not schedule:
+            return Response({"error": "Schedule not found"}, status=status.HTTP_404_NOT_FOUND)
+
+        slot = schedule.slot
+
+        # ?? Send to ESP32
+        send_delete_schedule(slot)
+
+        # ??? Delete from DB
+        schedule.delete()
+
+        return Response(
+            {"status": f"??? Schedule slot {slot} deleted successfully"},
+            status=status.HTTP_200_OK,
+        )
+
+    except Exception as e:
+        return Response({"error": str(e)}, status=status.HTTP_400_BAD_REQUEST)
+
+
+class ProjectViewSet(viewsets.ModelViewSet):
+    queryset = Project.objects.all()
+    serializer_class = ProjectSerializer
+
+class SensorDataViewSet(viewsets.ReadOnlyModelViewSet):
+    queryset = SensorData.objects.all().order_by('-timestamp')[:100]
+    serializer_class = SensorDataSerializer
+
+
+
+
+
+
+
+
+
+
+# project/models.py
+from django.db import models
+
+class Device(models.Model):
+    mac = models.CharField(max_length=50, unique=True)
+    ip_address = models.GenericIPAddressField(null=True, blank=True)
+    firmware_version = models.CharField(max_length=20, default="1.0.0")
+    last_seen = models.DateTimeField(auto_now=True)
+
+    def __str__(self):
+        return self.mac
+
+class DeviceConfig(models.Model):
+    mac_address = models.CharField(max_length=50, unique=True)
+    temp_threshold_c = models.FloatField(default=30.0)    # Celsius threshold
+    created_at = models.DateTimeField(auto_now_add=True)
+    updated_at = models.DateTimeField(auto_now=True)
+
+    def __str__(self):
+        return f"{self.mac_address} - T_thresh={self.temp_threshold_c}"
+
+ 
+class Schedule(models.Model):
+    slot = models.PositiveIntegerField()
+    valveName = models.CharField(max_length=50)
+    startHour = models.IntegerField()
+    startMinute = models.IntegerField()
+    endTime = models.CharField(max_length=5)   # e.g. "09:00"
+    valveStatus = models.BooleanField(default=True)
+    days = models.CharField(max_length=100)    # e.g. "Mon,Tue,Wed"
+    created_at = models.DateTimeField(auto_now_add=True)
+
+    def __str__(self):
+        return f"Slot {self.slot}: {self.valveName} ({self.startHour:02}:{self.startMinute:02}-{self.endTime})"
+
+class SensorData(models.Model):   # ? Make sure this class name matches
+    mac = models.CharField(max_length=50)
+    sensor = models.CharField(max_length=50)
+    value = models.FloatField()
+    timestamp = models.DateTimeField()
+
+    class Meta:
+        db_table = 'sensor_data'
+
+    def __str__(self):
+        return f"{self.mac} - {self.sensor}: {self.value}"
+
+
+class Project(models.Model):
+    PROJECT_TYPES = [
+        ("irrigation", "Irrigation"),
+        ("solar", "Solar"),
+        ("pump", "Pump"),
+        ("lighting", "Lighting"),
+    ]
+
+    project_name = models.CharField(max_length=100)
+    description = models.TextField(blank=True)
+    project_type = models.CharField(max_length=50, choices=PROJECT_TYPES)
+
+    soil_moisture_1 = models.DecimalField(max_digits=5, decimal_places=2, null=True, blank=True)
+    soil_moisture_2 = models.DecimalField(max_digits=5, decimal_places=2, null=True, blank=True)
+    temperature_ds18b20 = models.DecimalField(max_digits=5, decimal_places=2, null=True, blank=True)
+    temperature_dht = models.DecimalField(max_digits=5, decimal_places=2, null=True, blank=True)
+    humidity_dht = models.DecimalField(max_digits=5, decimal_places=2, null=True, blank=True)
+
+    created_at = models.DateTimeField(auto_now_add=True)
+
+    def __str__(self):
+        return f"{self.project_name} ({self.project_type})"
+
+
+
+
+old
+
+import paho.mqtt.publish as publish
+
+# MQTT Configuration
+MQTT_BROKER = "46.202.167.106"
+MQTT_PORT = 1883
+MAC_ADDRESS = "A0:B7:65:DC:72:50"
+
+
+
+def send_temp_threshold(mac, threshold):
+    topic = f"project/irrigation/{mac}/config"
+    payload = f"TEMP/{threshold:.2f}"   # e.g. TEMP/28.50
+    print(f"?? Sending config to {topic}: {payload}")
+    publish.single(topic, payload, hostname=MQTT_BROKER, port=MQTT_PORT)
+
+
+# ---------------------------------------------------------------------
+# ? ADD / UPDATE Schedule
+# ---------------------------------------------------------------------
+def send_add_schedule(valve_name, start_hour, start_minute, end_time, valve_status, days, slot=0):
+    """
+    Send new or updated schedule to ESP32.
+
+    Expected final MQTT payload (matches frontend format):
+        <slot>/<start>/<end>/<valve>/<status>/<days>
+
+    Example:
+        1/11:01/11:02/motor_1/1/Tue
+    """
+    try:
+        start_time = f"{start_hour:02}:{start_minute:02}"
+        payload = f"{slot}/{start_time}/{end_time}/{valve_name}/{valve_status}/{days}"
+
+        topic = f"project/irrigation/{MAC_ADDRESS}/timer"
+        print(f"? Publishing ADD/UPDATE to {topic}: {payload}")
+
+        publish.single(topic, payload, hostname=MQTT_BROKER, port=MQTT_PORT)
+
+    except Exception as e:
+        print(f"? MQTT publish failed (send_add_schedule): {e}")
+
+
+# ---------------------------------------------------------------------
+# ? DELETE Schedule
+# ---------------------------------------------------------------------
+def send_delete_schedule(slot: int):
+    """
+    Sends delete message to ESP32.
+    Payload: <slot>
+    Topic: project/irrigation/<MAC_ADDRESS>/delete
+    """
+    topic = f"project/irrigation/{MAC_ADDRESS}/delete"
+    payload = str(slot)  # ?? Matches your ESP32 code
+    print(f"??? Sending delete command: {payload} ? {topic}")
+    publish.single(topic, payload, hostname=MQTT_BROKER, port=MQTT_PORT)
+
+# ---------------------------------------------------------------------
+# ? REQUEST Schedule List (Sync)
+# ---------------------------------------------------------------------
+def request_schedule_list():
+    """
+    Request ESP32 to send back the list of all schedules.
+    Payload: GET
+    """
+    try:
+        topic = f"project/irrigation/{MAC_ADDRESS}/list"
+        payload = "GET"
+
+        print(f"?? Requesting ESP32 schedule list from {topic}")
+        publish.single(topic, payload, hostname=MQTT_BROKER, port=MQTT_PORT)
+
+    except Exception as e:
+        print(f"? MQTT publish failed (request_schedule_list): {e}")
+
+
+
+
+def send_valve_command(mac_address, valve_name, valve_status):
+    import paho.mqtt.client as mqtt
+
+    BROKER = "46.202.167.106"  # adjust if needed
+    PORT = 1883
+
+    topic = f"project/irrigation/{mac_address}/{valve_name}"
+    payload = str(valve_status)  # "1" = ON, "0" = OFF
+
+    client = mqtt.Client()
+    client.connect(BROKER, PORT, 5)
+    client.publish(topic, payload)
+    client.disconnect()
+
+    print(f"? Sent MQTT ? {topic} = {payload}")
+
+
+def send_control_signal(mac_address, valve_status):
+    import paho.mqtt.client as mqtt
+
+    BROKER = "46.202.167.106"
+    PORT = 1883
+    topic = f"project/irrigation/{mac_address}/timer"
+    payload = str(valve_status)
+
+    client = mqtt.Client()
+    client.connect(BROKER, PORT, 5)
+    client.publish(topic, payload)
+    client.disconnect()
+    print(f"? Sent control ? {topic} = {payload}")
+
+
+app
+
+from django.apps import AppConfig
+
+
+class ProjectsConfig(AppConfig):
+    default_auto_field = 'django.db.models.BigAutoField'
+    name = 'projects'
